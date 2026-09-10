@@ -45,6 +45,7 @@ player2_img = pygame.transform.scale(player2_img, (PLAYER_SIZE, PLAYER_SIZE))
 
 
 life1, life2 = MAX_LIFE, MAX_LIFE
+screen_shake = 0
 
 reverse1 = reverse2 = False
 reverse_timer1 = reverse_timer2 = 0
@@ -286,11 +287,35 @@ class KeyWrapper:
             return self.ai_keys[item]
         return self.real_keys[item]
 
-ai_last_shot_time = 0
-ai_stuck_counter = 0
-ai_last_pos = None
-ai_strafe_dir = 1
-ai_strafe_timer = 0
+# --- Constantes IA nommées ---
+AI_BULLET_DANGER_RANGE  = 650   # Portée max de détection balle menaçante (px)
+AI_BULLET_HIT_MARGIN    = 16    # Marge verticale balle → corps du bot
+AI_SHIELD_REFLEX_DIST   = 220   # Distance déclenchement bouclier réflexe (Cauchemar)
+AI_BONUS_RUSH_SCORE     = 350   # Score max pour foncer vers un bonus
+AI_BONUS_HP_LOW         = 3     # PV en dessous desquels prioriser les bonus vie
+AI_OPTIMAL_X_MAX        = 400   # Distance X idéale max avant de s'approcher
+AI_OPTIMAL_X_MIN        = 220   # Distance X idéale min avant de reculer
+AI_NEAR_EDGE            = 120   # Marge bord d'écran
+AI_CLOSE_RANGE          = 150   # Distance X trop proche → reculer
+AI_CLOSE_EDGE           = 100   # Marge bord gauche/droit
+AI_STUCK_FRAMES         = 20    # Frames immobiles avant urgence anti-blocage
+AI_SHOCKWAVE_RANGE      = 650   # Portée onde de choc
+AI_SHOCKWAVE_MIN_DIST   = 250   # Distance min déclenchement onde de choc
+AI_SHOT_CD_CAUCHEMAR    = 200   # Cooldown tir Cauchemar (ms)
+AI_SHOT_CD_DIFFICILE    = 350   # Cooldown tir Difficile (ms)
+AI_SHOT_CD_DEFAULT      = 550   # Cooldown tir Facile/Moyen (ms)
+AI_STRAFE_MIN_MS        = 500   # Durée min strafe vertical (ms)
+AI_STRAFE_MAX_MS        = 900   # Durée max strafe vertical (ms)
+AI_OBSTACLE_STEP        = 28    # Anticipation collision obstacles (px) — fixe, vitesse appliquée par le moteur
+
+ai_last_shot_time       = 0
+ai_last_decision_time   = 0     # Timestamp de la dernière décision complète (pour reaction_time)
+ai_stuck_counter        = 0
+ai_last_pos             = None
+ai_strafe_dir           = 1
+ai_strafe_timer         = 0
+ai_is_aligned           = False
+ai_target_last_y        = None
 
 ai_target_move = {
     pygame.K_UP: False, pygame.K_DOWN: False,
@@ -298,221 +323,318 @@ ai_target_move = {
     pygame.K_RCTRL: False, pygame.K_l: False, pygame.K_p: False
 }
 
-def update_tactical_ai(bot, target, walls, lava_blocks, bonus_list, difficulty_name, safe_rect=None):
-    global ai_last_shot_time, ai_target_move, life2, index2, ability_cooldown2, ammo2, bullets1
-    global ai_stuck_counter, ai_last_pos, ai_strafe_dir, ai_strafe_timer
-    global player1_invisible, player2_invisible
+# ── Sous-fonctions IA ────────────────────────────────────────────────────────
 
-    now = pygame.time.get_ticks()
-    settings = AI_DIFFICULTY_SETTINGS.get(difficulty_name, AI_DIFFICULTY_SETTINGS["MOYEN"])
-    target_is_invisible = player1_invisible if bot == player2 else player2_invisible
-    align_tol = settings["align_y_tolerance"]
-
-    # Touches réinitialisées à chaque frame pour un mouvement 60 FPS fluide
-    keys_out = {
-        pygame.K_UP: False,
-        pygame.K_DOWN: False,
-        pygame.K_LEFT: False,
-        pygame.K_RIGHT: False,
-        pygame.K_RCTRL: False,
-        pygame.K_l: False,
-        pygame.K_p: False
-    }
-
-    # --- 0. URGENCE ZONE RÉTRÉCIE (Sudden Death) ---
-    if safe_rect:
-        safe_margin = safe_rect.inflate(-40, -40)
-        if not safe_margin.contains(bot):
-            desired_dx = 0
-            desired_dy = 0
-            if bot.centerx < safe_rect.centerx - 20: desired_dx = 1
-            elif bot.centerx > safe_rect.centerx + 20: desired_dx = -1
-
-            if bot.centery < safe_rect.centery - 20: desired_dy = 1
-            elif bot.centery > safe_rect.centery + 20: desired_dy = -1
-
-            if desired_dy < 0: keys_out[pygame.K_UP] = True
-            elif desired_dy > 0: keys_out[pygame.K_DOWN] = True
-            if desired_dx < 0: keys_out[pygame.K_LEFT] = True
-            elif desired_dx > 0: keys_out[pygame.K_RIGHT] = True
-
-            ai_target_move = keys_out
-            return keys_out
-
-    # --- 0.5. ESQUIVE RÉFLEXE DES BALLES (Modes Cauchemar et Difficile) ---
-    incoming_threat = None
-    incoming_bullets = bullets1 if bot == player2 else bullets2
-    if settings.get("dodge_bullets", False) and incoming_bullets:
-        closest_dist_x = 9999
-        for b in incoming_bullets:
-            b_rect = b["rect"]
-            vx = b.get("vx", 10)
-            is_moving_towards_bot = (vx > 0 and b_rect.centerx < bot.centerx) or (vx < 0 and b_rect.centerx > bot.centerx)
-
-            if is_moving_towards_bot:
-                dist_x = abs(b_rect.centerx - bot.centerx)
-                dist_y = abs(b_rect.centery - bot.centery)
-
-                # Balle alignée sur le corps du bot (va le toucher sur l'axe Y)
-                if dist_y < PLAYER_SIZE // 2 + 16 and dist_x < 650:
-                    if dist_x < closest_dist_x:
-                        closest_dist_x = dist_x
-                        incoming_threat = b
-
-    # --- 1. SÉLECTION DE LA CIBLE (Joueur 1 ou Bonus) ---
+def _ai_select_target(bot, target, bonus_list, settings, life_bot, target_vy=0, difficulty_name="MOYEN"):
+    """Choisit la position cible : joueur (avec tir d'anticipation si Difficile/Cauchemar) ou bonus prioritaire."""
     prio_bonus = None
-
+    best_score = 9999
     if settings["collect_bonuses"] and bonus_list:
-        best_score = 9999
         for b in bonus_list:
             b_rect = b["rect"]
             dist = math.hypot(bot.centerx - b_rect.centerx, bot.centery - b_rect.centery)
-            b_type = b["type"]
-
             weight = 1.0
-            if b_type == "life" and life2 < 3: weight = 0.2
-            elif b_type in ("shield", "armes", "laser"): weight = 0.4
-
+            if b["type"] == "life" and life_bot < AI_BONUS_HP_LOW:
+                weight = 0.2
+            elif b["type"] in ("shield", "armes", "laser"):
+                weight = 0.4
             score = dist * weight
             if score < best_score:
                 best_score = score
                 prio_bonus = b_rect
 
-    if target_is_invisible:
-        # L'adversaire est INVISIBLE : l'IA ne le voit pas et ne peut pas le traquer !
-        if prio_bonus:
-            target_x, target_y = prio_bonus.centerx, prio_bonus.centery
-        else:
-            target_x, target_y = bot.centerx, bot.centery
-    else:
-        target_x, target_y = target.centerx, target.centery
-        if prio_bonus and (life2 < 3 or best_score < 350):
-            target_x, target_y = prio_bonus.centerx, prio_bonus.centery
+    # Anticipation de la trajectoire verticale du joueur (Tir d'anticipation fluide)
+    lead_factor = 0.70 if difficulty_name == "CAUCHEMAR" else 0.35 if difficulty_name == "DIFFICILE" else 0.0
+    dist_x = abs(bot.centerx - target.centerx)
+    bullet_travel_frames = dist_x / BULLET_SPEED
+    predicted_y = target.centery + target_vy * bullet_travel_frames * lead_factor
+    predicted_y = max(PLAYER_SIZE // 2, min(HEIGHT - PLAYER_SIZE // 2, predicted_y))
 
-    # --- 2. DÉPLACEMENT TACTIQUE & ESQUIVE ---
+    target_x, target_y = target.centerx, int(predicted_y)
+    if prio_bonus and (life_bot < AI_BONUS_HP_LOW or best_score < AI_BONUS_RUSH_SCORE):
+        target_x, target_y = prio_bonus.centerx, prio_bonus.centery
+    return target_x, target_y, prio_bonus, best_score, predicted_y
+
+def _ai_detect_bullet_threat(bot, incoming_bullets):
+    """Détecte la balle en trajectoire directe la plus proche, ou (None, 9999)."""
+    incoming_threat = None
+    closest_dist_x = 9999
+    for b in incoming_bullets:
+        b_rect = b["rect"]
+        vx = b.get("vx", 10)
+        moving_toward = (vx > 0 and b_rect.centerx < bot.centerx) or \
+                        (vx < 0 and b_rect.centerx > bot.centerx)
+        if moving_toward:
+            dist_x = abs(b_rect.centerx - bot.centerx)
+            dist_y = abs(b_rect.centery - bot.centery)
+            if dist_y < PLAYER_SIZE // 2 + AI_BULLET_HIT_MARGIN and dist_x < AI_BULLET_DANGER_RANGE:
+                if dist_x < closest_dist_x:
+                    closest_dist_x = dist_x
+                    incoming_threat = b
+    return incoming_threat, closest_dist_x
+
+def _ai_compute_movement(bot, target_x, target_y, prio_bonus, incoming_threat, settings,
+                         difficulty_name, shield_bot, closest_dist_x, keys_out):
+    """Calcule desired_dx / desired_dy selon la tactique courante."""
+    global ai_strafe_dir, ai_strafe_timer, ai_is_aligned, sword1, sword2
+    now = pygame.time.get_ticks()
     desired_dx = 0
     desired_dy = 0
 
-    # Priorité d'esquive sur balle en approche
     if incoming_threat:
-        b_y = incoming_threat["rect"].centery
-        # S'éloigner du centre Y de la balle venue de face
-        desired_dy = -1 if bot.centery < b_y else 1
-
-        # Réflexe bouclier en Cauchemar si la balle est très proche (< 220px)
-        if difficulty_name == "CAUCHEMAR" and closest_dist_x < 220 and shield2:
+        ai_is_aligned = False
+        desired_dy = -1 if bot.centery < incoming_threat["rect"].centery else 1
+        if shield_bot and closest_dist_x < 450:
             keys_out[pygame.K_p] = True
     else:
         y_diff = target_y - bot.centery
-        if abs(y_diff) > align_tol:
-            desired_dy = 1 if y_diff > 0 else -1
+        abs_y = abs(y_diff)
+        align_tol = settings["align_y_tolerance"]
+
+        # Hystérésis d'alignement pour éliminer le tremblement haute fréquence :
+        # - Ne perd le statut aligné que si l'écart dépasse (align_tol + 24px)
+        if abs_y > align_tol + 24:
+            ai_is_aligned = False
+        # - Entre en alignement dès que l'écart est <= align_tol
+        elif abs_y <= align_tol:
+            ai_is_aligned = True
+
+        if ai_is_aligned:
+            # Deadzone : immobile verticalement si très proche (<= 12px) pour bloquer l'overshoot 60Hz
+            if abs_y <= 12:
+                desired_dy = 0
+            else:
+                desired_dy = 1 if y_diff > 0 else -1
         else:
-            # Alignement OK -> Strafe/Esquive verticale permanente
-            if now > ai_strafe_timer:
-                ai_strafe_dir *= -1
-                ai_strafe_timer = now + random.randint(350, 700)
-            desired_dy = ai_strafe_dir
+            desired_dy = 1 if y_diff > 0 else -1
 
     x_diff = target_x - bot.centerx
-    if prio_bonus:
+    opponent_has_sword = sword1 if bot == player2 else sword2
+
+    if opponent_has_sword and abs(x_diff) < 450:
+        # Fuite OBLIGATOIRE : ne pas laisser l'adversaire avec l'épée approcher !
+        desired_dx = -1 if x_diff > 0 else 1
+        ai_is_aligned = False
+    elif prio_bonus:
         if abs(x_diff) > 15:
             desired_dx = 1 if x_diff > 0 else -1
     else:
-        # Positionnement dynamique
-        if x_diff > 400:
+        if x_diff > AI_OPTIMAL_X_MAX:
             desired_dx = 1
-        elif x_diff < 220 and bot.x < WIDTH - 120:
+        elif x_diff < AI_OPTIMAL_X_MIN and bot.x < WIDTH - AI_NEAR_EDGE:
             desired_dx = 1
-        elif abs(x_diff) < 150 and bot.x > 100:
+        elif abs(x_diff) < AI_CLOSE_RANGE and bot.x > AI_CLOSE_EDGE:
             desired_dx = -1
-        else:
-            # Oscillation légère pour rester actif
-            desired_dx = 1 if (now // 500) % 2 == 0 else -1
+        # Sinon : rester en place sur X → plus de micro-oscillation robotique
 
-    # --- 3. SYSTÈME ANTI-BLOCAGE (Anti-Stuck Emergency) ---
+    return desired_dx, desired_dy
+
+def _ai_avoid_obstacles(bot, desired_dx, desired_dy, walls, lava_blocks, settings):
+    """Annule les directions qui causent une collision avec un mur ou de la lave."""
+    step = AI_OBSTACLE_STEP
+    if settings["avoid_lava"]:
+        if desired_dy != 0:
+            test_y = bot.copy()
+            test_y.y += desired_dy * step
+            if any(test_y.colliderect(l.inflate(16, 16)) for l in lava_blocks) or \
+               any(test_y.colliderect(w) for w in walls):
+                desired_dy = 0
+                if desired_dx == 0:
+                    desired_dx = 1 if bot.centerx < WIDTH // 2 else -1
+        if desired_dx != 0:
+            test_x = bot.copy()
+            test_x.x += desired_dx * step
+            if any(test_x.colliderect(l.inflate(16, 16)) for l in lava_blocks) or \
+               any(test_x.colliderect(w) for w in walls):
+                desired_dx = 0
+                if desired_dy == 0:
+                    desired_dy = 1 if bot.centery < HEIGHT // 2 else -1
+    return desired_dx, desired_dy
+
+# ── Fonction principale IA ───────────────────────────────────────────────────
+
+def update_tactical_ai(bot, target, walls, lava_blocks, bonus_list, difficulty_name, safe_rect=None):
+    global ai_last_shot_time, ai_last_decision_time, ai_target_move
+    global life1, life2, index2, ability_cooldown2, ammo2, player2_max_health
+    global ai_stuck_counter, ai_last_pos, ai_target_last_y
+    global player1_invisible, player2_invisible
+    global shield2, shield_active2, sword1, sword2, bullets1, bullets2
+
+    now = pygame.time.get_ticks()
+    settings = AI_DIFFICULTY_SETTINGS.get(difficulty_name, AI_DIFFICULTY_SETTINGS["MOYEN"])
+    reaction_time = settings["reaction_time"]
+
+    keys_out = {
+        pygame.K_UP: False, pygame.K_DOWN: False,
+        pygame.K_LEFT: False, pygame.K_RIGHT: False,
+        pygame.K_RCTRL: False, pygame.K_l: False, pygame.K_p: False
+    }
+
+    # --- 0. URGENCE ZONE RÉTRÉCIE (Sudden Death) — ignore le temps de réaction ---
+    if safe_rect:
+        safe_margin = safe_rect.inflate(-40, -40)
+        if not safe_margin.contains(bot):
+            desired_dx = desired_dy = 0
+            if bot.centerx < safe_rect.centerx - 20: desired_dx = 1
+            elif bot.centerx > safe_rect.centerx + 20: desired_dx = -1
+            if bot.centery < safe_rect.centery - 20: desired_dy = 1
+            elif bot.centery > safe_rect.centery + 20: desired_dy = -1
+            if desired_dy < 0: keys_out[pygame.K_UP] = True
+            elif desired_dy > 0: keys_out[pygame.K_DOWN] = True
+            if desired_dx < 0: keys_out[pygame.K_LEFT] = True
+            elif desired_dx > 0: keys_out[pygame.K_RIGHT] = True
+            ai_target_move = keys_out
+            return keys_out
+
+    # --- TEMPS DE RÉACTION : rejouer la dernière décision pendant reaction_time ms ---
+    if reaction_time > 0 and (now - ai_last_decision_time) < reaction_time:
+        keys_out.update({k: v for k, v in ai_target_move.items()
+                         if k in (pygame.K_UP, pygame.K_DOWN, pygame.K_LEFT, pygame.K_RIGHT)})
+        # Les tirs sont toujours recalculés (pas bloqués par le temps de réaction)
+        target_is_invisible = player1_invisible if bot == player2 else player2_invisible
+        if not target_is_invisible and ammo2 > 0:
+            y_dist = abs(bot.centery - target.centery)
+            align_tol = settings["align_y_tolerance"]
+            shot_cd = (AI_SHOT_CD_CAUCHEMAR if difficulty_name == "CAUCHEMAR"
+                       else AI_SHOT_CD_DIFFICILE if difficulty_name == "DIFFICILE"
+                       else AI_SHOT_CD_DEFAULT)
+            if y_dist <= align_tol + 20 and now - ai_last_shot_time > shot_cd:
+                keys_out[pygame.K_RCTRL] = True
+                ai_last_shot_time = now
+        return keys_out
+
+    # ── Calcul vélocité du joueur pour l'anticipation ─────────────────────────
+    if ai_target_last_y is None:
+        target_vy = 0
+    else:
+        target_vy = target.centery - ai_target_last_y
+    ai_target_last_y = target.centery
+
+    # ── Nouvelle décision de mouvement ──────────────────────────────────────
+    ai_last_decision_time = now
+    target_is_invisible = player1_invisible if bot == player2 else player2_invisible
+    align_tol = settings["align_y_tolerance"]
+
+    # --- 0.5. DÉTECTION BALLE MENAÇANTE ---
+    incoming_bullets = bullets1 if bot == player2 else bullets2
+    if settings.get("dodge_bullets", False) and incoming_bullets:
+        incoming_threat, closest_dist_x = _ai_detect_bullet_threat(bot, incoming_bullets)
+    else:
+        incoming_threat, closest_dist_x = None, 9999
+
+    # --- 1. SÉLECTION CIBLE (avec prédiction de trajectoire) ---
+    if target_is_invisible:
+        prio_bonus = None
+        if settings["collect_bonuses"] and bonus_list:
+            _, _, prio_bonus, _, _ = _ai_select_target(bot, target, bonus_list, settings, life2, target_vy, difficulty_name)
+        target_x = prio_bonus.centerx if prio_bonus else bot.centerx
+        target_y = prio_bonus.centery if prio_bonus else bot.centery
+        predicted_y = target_y
+    else:
+        target_x, target_y, prio_bonus, _, predicted_y = _ai_select_target(bot, target, bonus_list, settings, life2, target_vy, difficulty_name)
+
+    # --- 2. CALCUL DÉPLACEMENT ---
+    desired_dx, desired_dy = _ai_compute_movement(
+        bot, target_x, target_y, prio_bonus,
+        incoming_threat, settings, difficulty_name, shield2, closest_dist_x, keys_out
+    )
+
+    # --- 3. ANTI-BLOCAGE ---
     current_pos = (bot.x, bot.y)
     if ai_last_pos and current_pos == ai_last_pos and (desired_dx != 0 or desired_dy != 0):
         ai_stuck_counter += 1
     else:
         ai_stuck_counter = 0
     ai_last_pos = current_pos
-
-    if ai_stuck_counter > 20:
+    if ai_stuck_counter > AI_STUCK_FRAMES:
         desired_dy = random.choice([-1, 1])
         desired_dx = random.choice([-1, 1])
 
-    # --- 4. EVITEMENT MUR & LAVE ---
-    step = 28
-    if settings["avoid_lava"]:
-        # Test Y
-        if desired_dy != 0:
-            test_y = bot.copy()
-            test_y.y += desired_dy * step
-            hit_lava = any(test_y.colliderect(l_rect.inflate(16, 16)) for l_rect in lava_blocks)
-            hit_wall = any(test_y.colliderect(w) for w in walls)
-            if hit_lava or hit_wall:
-                desired_dy = 0
-                if desired_dx == 0:
-                    desired_dx = 1 if bot.centerx < WIDTH // 2 else -1
-
-        # Test X
-        if desired_dx != 0:
-            test_x = bot.copy()
-            test_x.x += desired_dx * step
-            hit_lava = any(test_x.colliderect(l_rect.inflate(16, 16)) for l_rect in lava_blocks)
-            hit_wall = any(test_x.colliderect(w) for w in walls)
-            if hit_lava or hit_wall:
-                desired_dx = 0
-                if desired_dy == 0:
-                    desired_dy = 1 if bot.centery < HEIGHT // 2 else -1
+    # --- 4. ÉVITEMENT OBSTACLES ---
+    desired_dx, desired_dy = _ai_avoid_obstacles(bot, desired_dx, desired_dy, walls, lava_blocks, settings)
 
     if desired_dy < 0: keys_out[pygame.K_UP] = True
     elif desired_dy > 0: keys_out[pygame.K_DOWN] = True
-
     if desired_dx < 0: keys_out[pygame.K_LEFT] = True
     elif desired_dx > 0: keys_out[pygame.K_RIGHT] = True
 
-    # --- 5. TIRS & CAPACITÉS (Impossible de cibler un adversaire invisible) ---
+    # --- 5. TIRS & CAPACITÉS ---
     if not target_is_invisible:
-        y_dist = abs(bot.centery - target.centery)
-        has_line_of_sight = True
-
+        y_dist = abs(bot.centery - predicted_y)
         bullet_line = pygame.Rect(
             min(bot.centerx, target.centerx),
             bot.centery - 6,
             abs(bot.centerx - target.centerx),
             12
         )
-        if any(bullet_line.colliderect(w) for w in walls):
-            has_line_of_sight = False
+        has_line_of_sight = not any(bullet_line.colliderect(w) for w in walls)
 
-        shot_cooldown = 200 if difficulty_name == "CAUCHEMAR" else (350 if difficulty_name == "DIFFICILE" else 550)
+        shot_cd = (AI_SHOT_CD_CAUCHEMAR if difficulty_name == "CAUCHEMAR"
+                   else AI_SHOT_CD_DIFFICILE if difficulty_name == "DIFFICILE"
+                   else AI_SHOT_CD_DEFAULT)
         if y_dist <= align_tol + 20 and has_line_of_sight and ammo2 > 0:
-            if now - ai_last_shot_time > shot_cooldown:
+            if now - ai_last_shot_time > shot_cd:
                 keys_out[pygame.K_RCTRL] = True
                 ai_last_shot_time = now
 
+        # --- Activation du bouclier stocké (ramassé via bonus) ---
+        if shield2 and not shield_active2:
+            if incoming_threat and closest_dist_x < 450:
+                keys_out[pygame.K_p] = True
+            elif life2 <= 1 and y_dist <= align_tol + 40:
+                keys_out[pygame.K_p] = True
+            elif settings["use_ability"] and y_dist <= align_tol + 20 and has_line_of_sight:
+                keys_out[pygame.K_p] = True
+
+        # --- Activation des capacités de classe selon l'index2 ---
         if settings["use_ability"] and ability_cooldown2 <= 0:
-            if index2 == 7:  # Soldat : Onde de choc
+            if index2 == 1:  # Creeper vert : bouclier léger
+                if life2 <= 2 or len(bullets1) > 2 or (has_line_of_sight and y_dist <= align_tol + 30):
+                    keys_out[pygame.K_l] = True
+                    keys_out[pygame.K_p] = True
+
+            elif index2 == 2:  # Futuriste bleu : téléportation 180px
+                dist_to_player = math.hypot(bot.centerx - target.centerx, bot.centery - target.centery)
+                opponent_has_sword = sword1 if bot == player2 else sword2
+
+                # OBLIGATOIRE : Si l'adversaire a l'épée et s'approche (dist < 350px), téléportation de fuite immédiate !
+                if opponent_has_sword and dist_to_player < 350:
+                    keys_out[pygame.K_l] = True
+                elif incoming_threat and closest_dist_x < 220:
+                    keys_out[pygame.K_l] = True
+                elif safe_rect and not safe_rect.contains(bot):
+                    keys_out[pygame.K_l] = True
+                elif life1 <= 1 and dist_to_player < 300:
+                    keys_out[pygame.K_l] = True
+
+            elif index2 == 4:  # Creeper rose : soin léger (+2 HP)
+                if life2 <= player2_max_health - 2:
+                    keys_out[pygame.K_l] = True
+
+            elif index2 == 5:  # Futuriste rouge : double tir (3s)
+                if has_line_of_sight and y_dist <= align_tol + 30 and ammo2 >= 2:
+                    keys_out[pygame.K_l] = True
+
+            elif index2 == 6:  # Ninja noir : invisibilité (3s)
+                dist_to_target = math.hypot(bot.centerx - target.centerx, bot.centery - target.centery)
+                if dist_to_target < 450 or life2 <= 2:
+                    keys_out[pygame.K_l] = True
+
+            elif index2 == 7:  # Soldat : onde de choc
                 dx = target.centerx - bot.centerx
                 dy = target.centery - bot.centery
                 dist = math.hypot(dx, dy)
-
-                if dist < 650:
-                    push_dist = min(450, (650 - dist) * 0.9)
+                if dist < AI_SHOCKWAVE_RANGE:
+                    push_dist = min(450, (AI_SHOCKWAVE_RANGE - dist) * 0.9)
                     proj_x = target.centerx + (dx / max(1, dist)) * push_dist
                     proj_y = target.centery + (dy / max(1, dist)) * push_dist
                     proj_rect = pygame.Rect(proj_x - 20, proj_y - 20, 40, 40)
-
-                    if any(proj_rect.colliderect(l_rect) for l_rect in lava_blocks) or dist < 220:
+                    if any(proj_rect.colliderect(l) for l in lava_blocks) or dist < AI_SHOCKWAVE_MIN_DIST:
                         keys_out[pygame.K_l] = True
-
-            elif index2 in (1, 4) and (life2 <= 2 or len(bullets1) > 2):
-                keys_out[pygame.K_l] = True
-                keys_out[pygame.K_p] = True
 
     ai_target_move = keys_out
     return keys_out
+
 
 def get_preset_maps():
     return {
@@ -2704,6 +2826,7 @@ def reset_game():
     global player1_invisible, player2_invisible
     global double_timer1, double_timer2
     global laser_timer1, laser_timer2
+    global ai_last_shot_time, ai_last_decision_time, ai_stuck_counter, ai_last_pos, ai_is_aligned, ai_target_last_y
 
     # --- Réinitialiser positions ---
     player1.x, player1.y = 100, HEIGHT // 2 - PLAYER_SIZE // 2
@@ -2738,6 +2861,12 @@ def reset_game():
     press_time1 = press_time2 = None
     burst_fired1 = burst_fired2 = False
     flash1 = flash2 = 0
+    ai_last_shot_time = 0
+    ai_last_decision_time = 0
+    ai_stuck_counter = 0
+    ai_last_pos = None
+    ai_is_aligned = False
+    ai_target_last_y = None
 
     # --- Réinitialiser les statistiques de match ---
     global match_stats
@@ -2876,7 +3005,7 @@ def reset_round():
     global bullets1, bullets2, bonus_list
     global reload_timer1, reload_timer2
     global press_time1, press_time2, burst_fired1, burst_fired2
-    global flash1, flash2
+    global flash1, flash2, screen_shake
     global speed_multiplier1, speed_multiplier2
     global shield1, shield2, sword1, sword2, speed1, speed2, reverse1, reverse2
     global double_shot1, double_shot2, laser1, laser2
@@ -2914,6 +3043,7 @@ def reset_round():
     press_time1 = press_time2 = None
     burst_fired1 = burst_fired2 = False
     flash1 = flash2 = 0
+    screen_shake = 0
 
     apply_skin_effects()
     global player1_max_health, player2_max_health
@@ -3128,42 +3258,70 @@ def activate_ability(player_idx, keys, key_activate, player_id):
 
 
 
-        elif player_idx == 2:  # Futuriste bleu : téléportation courte
-            TELEPORT_DISTANCE = 150
+        elif player_idx == 2:  # Futuriste bleu : téléportation à travers les murs (180px)
+            TELEPORT_DIST = 180
             player = player1 if player_id == 1 else player2
+            other_player = player2 if player_id == 1 else player1
 
-            # Nouvelle position potentielle
-            new_x = player.x + TELEPORT_DISTANCE if player_id == 1 else player.x - TELEPORT_DISTANCE
-            new_x = max(0, min(WIDTH - PLAYER_SIZE, new_x))  # rester dans l'écran
-            new_rect = player.copy()
-            new_rect.x = new_x
-
-            # Vérifier collision avec les murs
-            if any(new_rect.colliderect(w) for w in walls):
-                # Trouver la distance jusqu'au mur le plus proche
-                distances = []
-                for w in walls:
-                    if player_id == 1:  # téléportation vers la droite
-                        if player.right <= w.left:
-                            distances.append(w.left - player.right)
-                    else:  # téléportation vers la gauche
-                        if player.left >= w.right:
-                            distances.append(player.left - w.right)
-
-                if distances:
-                    closest = min(distances)
-                    if player_id == 1:
-                        new_x = player.x + min(TELEPORT_DISTANCE, closest - 1)
-                    else:
-                        new_x = player.x - min(TELEPORT_DISTANCE, closest - 1)
+            # Direction du saut (clavier pour joueur humain, évitement tactique pour l'IA)
+            direction = 1 if player_id == 1 else -1
+            if player_id == 1:
+                if keys[pygame.K_d]: direction = 1
+                elif keys[pygame.K_q]: direction = -1
+            else:
+                if keys[pygame.K_RIGHT]: direction = 1
+                elif keys[pygame.K_LEFT]: direction = -1
                 else:
-                    # Aucun mur proche, reste sur place
-                    new_x = player.x
+                    # IA : s'éloigner si l'adversaire a l'épée ou s'approche
+                    if other_player.centerx < player.centerx:
+                        direction = 1
+                    else:
+                        direction = -1
 
-            # Appliquer la téléportation
-            player.x = new_x
+            # Particules sur la position de départ (effet dématérialisation)
+            for _ in range(10):
+                particles.append({
+                    "x": player.centerx, "y": player.centery,
+                    "vx": random.uniform(-3, 3), "vy": random.uniform(-3, 3),
+                    "size": random.randint(3, 6), "color": (0, 220, 255),
+                    "lifetime": 15
+                })
+
+            target_x = max(0, min(WIDTH - PLAYER_SIZE, player.x + direction * TELEPORT_DIST))
+
+            # Calcul de la destination valide (permet de traverser les murs !)
+            best_x = player.x
+            test_rect = player.copy()
+            test_rect.x = target_x
+
+            is_wall_free = not any(test_rect.colliderect(w) for w in walls)
+            is_lava_free = not any(test_rect.colliderect(l) for l in lava_blocks)
+
+            if is_wall_free and is_lava_free:
+                best_x = target_x
+            else:
+                # Si le spot exact de destination tombe DANS un mur ou de la lave,
+                # recherche du spot valide le plus éloigné disponible le long du saut
+                for step in range(TELEPORT_DIST, 0, -10):
+                    cand_x = max(0, min(WIDTH - PLAYER_SIZE, player.x + direction * step))
+                    test_rect.x = cand_x
+                    if not any(test_rect.colliderect(w) for w in walls) and not any(test_rect.colliderect(l) for l in lava_blocks):
+                        best_x = cand_x
+                        break
+
+            player.x = best_x
+
+            # Particules sur la position d'arrivée (effet rematérialisation)
+            for _ in range(10):
+                particles.append({
+                    "x": player.centerx, "y": player.centery,
+                    "vx": random.uniform(-3, 3), "vy": random.uniform(-3, 3),
+                    "size": random.randint(3, 6), "color": (0, 255, 255),
+                    "lifetime": 15
+                })
+
             duration = 0
-            cd = 8000
+            cd = 7000
 
 
         elif player_idx == 4:  # Creeper rose : soin léger
@@ -3261,8 +3419,10 @@ def game():
     global player1_speed, player2_speed
     global player1_max_health, player2_max_health
     global selected_game_mode, vs_ai_mode, ai_difficulty
+    global screen_shake
     
     flash1 = flash2 = 0
+    screen_shake = 0
     running = True
     
     ability_active1 = ability_active2 = False
@@ -3313,6 +3473,16 @@ def game():
                 safe_rect=safe_rect
             )
             keys = KeyWrapper(keys, ai_keys)
+
+        # Activations de bouclier (supporte clavier physique et IA via KeyWrapper)
+        if keys[pygame.K_r] and shield1:
+            shield_active1 = True
+            shield1 = False
+            shield_sound.play()
+        if keys[pygame.K_p] and shield2:
+            shield_active2 = True
+            shield2 = False
+            shield_sound.play()
 
         # Activation capacités
         activate_ability(index1, keys, pygame.K_a, 1)
@@ -3765,8 +3935,26 @@ def game():
                 s = pygame.Surface((player.width, player.height), pygame.SRCALPHA)
                 s.fill((255, 255, 0, alpha))
                 screen.blit(s, player.topleft)
+                if flash == FLASH_DURATION:
+                    screen_shake = 15
+                    
         if flash1 > 0: flash1 -= 1
         if flash2 > 0: flash2 -= 1
+
+        if screen_shake > 0:
+            offset_x = random.randint(-screen_shake, screen_shake)
+            offset_y = random.randint(-screen_shake, screen_shake)
+            screen_copy = screen.copy()
+            screen.fill((0, 0, 0))
+            screen.blit(screen_copy, (offset_x, offset_y))
+            screen_shake = max(0, screen_shake - 2)
+
+        if life1 == 1 or life2 == 1:
+            danger_alpha = int(70 + 40 * math.sin(pygame.time.get_ticks() / 150.0))
+            danger_surface = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            pygame.draw.rect(danger_surface, (255, 0, 0, danger_alpha), danger_surface.get_rect(), width=30)
+            pygame.draw.rect(danger_surface, (255, 0, 0, max(0, danger_alpha - 30)), danger_surface.get_rect().inflate(-60, -60), width=40)
+            screen.blit(danger_surface, (0, 0))
 
         pygame.display.flip()
 
